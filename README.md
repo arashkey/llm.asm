@@ -5,7 +5,9 @@
 **AI where it doesn't belong: bare metal, Ring `-1` hypervisors, and Linux kernel eBPF.**  
 *Zero libc. Zero runtime dependencies. Tens of kilobytes.*
 
-[Projects](#projects) · [Benchmarks](#benchmarks) · [Proof](#proof) · [Quick Start](#quick-start) · [Ecosystem](#ecosystem) · [Contributing](#contributing) · [MIT License](LICENSE)
+**English** · [فارسی](README-fa.md)
+
+[Projects](#projects) · [Ollama Bridge](#ollama-bridge-this-fork) · [Benchmarks](#benchmarks) · [Proof](#proof) · [Quick Start](#quick-start) · [Ecosystem](#ecosystem) · [Contributing](#contributing) · [MIT License](LICENSE)
 
 </div>
 
@@ -21,6 +23,46 @@
 | [`04`](04-ring1-kernel-surgeon/) | [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/) · Ring `-1` SVM Hypervisor | **75.4 KB** (`75,424 B`) | NASM + zero-libc C | MiniCPM5-2B live kernel crash patcher, `97.54%` pass@1 (`119/122`), `0%` dangerous |
 | [`05`](05-ebpf-jev/) | [`05-ebpf-jev/`](05-ebpf-jev/) · Linux `6.12` eBPF LSM | **21.3 KB** (`21,280 B`) | eBPF C + INT8 RNN | `5.65 µs` median hook, `0` floats, `500/500` `0-LSB` parity, atomic hot-swap |
 | [`06`](06-zero-app-os/) | [`06-zero-app-os/`](06-zero-app-os/) · Zero-App Ephemeral OS | **113 KB** (`115,160 B`) | Pure x86-64 NASM | `0` apps, `0` C, `0 GB` disk, MiniCPM5-2B writes x86-64 games live + Ring-0 `#PF` PATCH in ~0.3s |
+
+---
+
+## Ollama Bridge (this fork)
+
+This fork adds [`ollama-bridge/`](ollama-bridge/): a small ASP.NET Core service (.NET 11, C#) that exposes the Phase 2 bare-metal OS as an **Ollama-compatible HTTP API**. Any Ollama client (Open WebUI, Continue, `curl`, the Ollama SDKs, ...) can chat with Qwen3-0.6B running in a VM that has no operating system, through the VM's COM1 serial port.
+
+```text
+Ollama client ──HTTP :11434──▶ ollama-bridge ──COM1 serial (named pipe / TCP)──▶ asm-llm OS (VMware / QEMU)
+```
+
+**What was added and changed:**
+
+- **`ollama-bridge/`** (new, ~700 lines of C#):
+  - `OllamaEndpoints.cs` - `GET /`, `/api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate`. Streaming (NDJSON, token by token) and non-streaming replies, `think`, `options.num_predict`, `done_reason` (`stop` / `length`), and Ollama timing fields (`prompt_eval_count`, `eval_count`, durations) read from the OS stats line.
+  - `AsmLlmSession.cs` - drives the OS `asm-llm>` REPL: re-syncs with the prompt after a connect or an error, switches `/think` / `/nothink`, types each line in 8-byte chunks and waits for the echo so the 16-byte UART FIFO never overflows, and continues replies cut at the OS `max_tokens` with `/more`.
+  - **KV-cache reuse:** the bridge remembers which conversation the OS KV-cache holds. A follow-up chat turn sends only the new user message; an unknown history is cleared with `/clear` and replayed as one flattened prompt.
+  - `SerialLink.cs` - transport: `pipe:NAME` (VMware named pipe `\\.\pipe\NAME`) or `tcp:HOST:PORT` (QEMU / Proxmox serial socket).
+  - `Program.cs` - CORS (like `OLLAMA_ORIGINS`), the Chrome Private Network Access opt-in, and JSON bodies without a `Content-Type` header, as Ollama accepts them.
+  - Requests are served one at a time (the OS has one REPL). A VM that is off or silent gets a `503` answer.
+- **`02-baremetal-os/`** (small kernel changes):
+  - `LINE_BUF_SIZE` raised from `1024` to `8192` bytes (`os_constants.inc`), so long prompts from the bridge fit.
+  - `Ctrl-K` (`EMBED_NL_KEY`, `0x0B`) is stored as a newline by `console_readline` (`drivers.asm`), so a multi-line prompt arrives as one input line.
+  - `serial_try_getc` treats an LSR value of `0xFF` as "no UART" (floating bus), so the OS no longer reads garbage when the VM has no serial port (e.g. VMware).
+- **Repository:** `.gitignore` for Visual Studio / .NET output, models and build artifacts, plus `.gitattributes`.
+
+**Run it:**
+
+1. Rebuild the OS image so it has the kernel changes above: `make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin` (see [02-baremetal-os/README.md](02-baremetal-os/README.md)).
+2. Give the VM a serial port the bridge can reach:
+   - **VMware:** add a serial port → *Use named pipe* `\\.\pipe\asmllm`, *This end is the server*, *The other end is an application*.
+   - **QEMU:** `-serial tcp:127.0.0.1:4555,server=on,wait=off`, then set `Bridge:Transport` to `tcp:127.0.0.1:4555`.
+3. Start the bridge (needs the .NET 11 SDK): `dotnet run --project ollama-bridge`. It listens on `http://127.0.0.1:11434`, so stop a real Ollama first or change `Urls`.
+4. Point any Ollama client at `http://127.0.0.1:11434` with model `qwen3:0.6b`:
+
+```bash
+curl http://127.0.0.1:11434/api/chat -d '{"model":"qwen3:0.6b","messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+Settings live in [`ollama-bridge/appsettings.json`](ollama-bridge/appsettings.json), section `Bridge`: `Transport`, `ModelName`, `CorsOrigins`, `MaxLineBytes`, `EchoChunkBytes`, `MaxContinuations`, `RequestTimeoutSeconds`, `ConnectTimeoutSeconds`, `CommandAttemptSeconds`.
 
 ---
 
@@ -111,8 +153,8 @@ make all   # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phas
 <details>
 <summary><b>System Requirements, Repository Layout &amp; Verification Summary</b></summary>
 
-- **Requirements:** x86-64 CPU with **AVX2 + FMA + F16C** (Phases 1–2 also build for AVX + SSE4.1 only with `AVX1=1`, Sandy / Ivy Bridge: [details](01-qwen3-inference/README.md#avx1-build-for-sandy-bridge--ivy-bridge-avx11); `make BUILD=build-sse2 SSE2=1 os` builds the bare-metal OS for any x86-64 CPU, SSE2 only, checked by `scripts/check_isa.py --profile sse2`), `nasm`, and GNU `binutils` (`ld`, `objcopy`). Phase 2 ISOs use `grub-mkrescue` (`grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso`) and `qemu-system-x86_64` (KVM). Phase 4 requires AMD SVM + NPT (`nested=1`) and kernel headers; Phase 5 targets Linux `6.12` (`CONFIG_BPF_LSM=y`). Python (`numpy`, optional `torch`/`transformers`) is only used for offline weight export and reference harnesses.
-- **Repository Map:** [`shared/`](shared/) (3,857-line shared NASM core reused across Phases 1–3), [`01-qwen3-inference/`](01-qwen3-inference/), [`02-baremetal-os/`](02-baremetal-os/), [`03-minigpt-train/`](03-minigpt-train/), [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/), [`05-ebpf-jev/`](05-ebpf-jev/), [`06-zero-app-os/`](06-zero-app-os/), [`scripts/`](scripts/), [`assets/`](assets/), [`Makefile`](Makefile).
+- **Requirements:** x86-64 CPU with **AVX2 + FMA + F16C** (Phases 1–2 also build for AVX + SSE4.1 only with `AVX1=1`, Sandy / Ivy Bridge: [details](01-qwen3-inference/README.md#avx1-build-for-sandy-bridge--ivy-bridge-avx11); `make BUILD=build-sse2 SSE2=1 os` builds the bare-metal OS for any x86-64 CPU, SSE2 only, checked by `scripts/check_isa.py --profile sse2`), `nasm`, and GNU `binutils` (`ld`, `objcopy`). Phase 2 ISOs use `grub-mkrescue` (`grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso`) and `qemu-system-x86_64` (KVM). Phase 4 requires AMD SVM + NPT (`nested=1`) and kernel headers; Phase 5 targets Linux `6.12` (`CONFIG_BPF_LSM=y`). Python (`numpy`, optional `torch`/`transformers`) is only used for offline weight export and reference harnesses. The Ollama bridge needs the .NET 11 SDK.
+- **Repository Map:** [`shared/`](shared/) (3,857-line shared NASM core reused across Phases 1–3), [`01-qwen3-inference/`](01-qwen3-inference/), [`02-baremetal-os/`](02-baremetal-os/), [`03-minigpt-train/`](03-minigpt-train/), [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/), [`05-ebpf-jev/`](05-ebpf-jev/), [`06-zero-app-os/`](06-zero-app-os/), [`ollama-bridge/`](ollama-bridge/) (Ollama-compatible HTTP API for Phase 2, C#), [`scripts/`](scripts/), [`assets/`](assets/), [`Makefile`](Makefile).
 - **Verification Highlights:**
   - **Phase 1:** `FAST_Q8=1` matches PyTorch FP32 `Qwen3-0.6B` (`cosine = 0.9996517`, `64/64` exact greedy tokens; `FAST_Q8=0` hits `1.000000000` vs Python Q8_0), deterministic across `1T..40T`.
   - **Phase 2:** 100% token-exact & byte-identical to Phase 1 across `1..32` KVM vCPUs (`134.9 tok/s` at 16 vCPUs) and real Proxmox VE (`55.4 tok/s`, `0 GB` disk).
